@@ -14,12 +14,13 @@ namespace Round
     {
         internal readonly string Name;
         internal readonly List<Entry> Children;
+        internal readonly Entry Parent;
         internal long Bytes, LogicalBytes;
         internal long AccessFileTime;
         internal bool Partial;
-        internal Entry(string name, bool directory)
+        internal Entry(string name, bool directory, Entry parent = null)
         {
-            Name = name;
+            Name = name; Parent = parent;
             if (directory) Children = new List<Entry>();
         }
     }
@@ -28,6 +29,8 @@ namespace Round
     {
         internal Entry Root;
         internal bool AccessDateOnly;
+        /// <summary>Le dimensioni provengono dagli elenchi delle cartelle: i flussi alternativi non sono inclusi.</summary>
+        internal bool FromDirectoryListing;
         internal long Files, Folders, Errors, Reparse, Duplicates;
         internal readonly List<string> Examples = new List<string>();
         internal readonly List<string> SkippedExamples = new List<string>();
@@ -92,6 +95,8 @@ namespace Round
         private static extern bool GetId(SafeFileHandle file, int type, out FileId info, int size);
         [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
         private static extern bool GetStreams(SafeFileHandle file, int type, IntPtr buffer, int size);
+        [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
+        private static extern bool GetDirectoryInfo(SafeFileHandle directory, int type, IntPtr buffer, int size);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool GetVolumeInformation(string root, IntPtr label, int labelSize, out uint serial, out uint maxName, out uint flags, IntPtr fs, int fsSize);
 
@@ -102,6 +107,13 @@ namespace Round
             internal Folder(string path, Entry entry) { Path = path; Entry = entry; }
         }
 
+        private const int DirectoryBufferSize = 64 * 1024;
+        private const int IdBothDirectoryInfo = 10, IdBothDirectoryRestartInfo = 11, FullDirectoryInfo = 14, FullDirectoryRestartInfo = 15;
+        // 2 = FileIdBothDirectoryInfo, 1 = FileFullDirectoryInfo, 0 = FindFirstFileEx con apertura di ogni file.
+        private int listingLevel = 2;
+        private bool hardLinks;
+        private readonly HashSet<long> seenIds = new HashSet<long>();
+        private readonly ThreadLocal<IntPtr> listings = new ThreadLocal<IntPtr>(() => Marshal.AllocHGlobal(DirectoryBufferSize), true);
         private readonly HashSet<FileId> links = new HashSet<FileId>();
         private readonly ScanResult result = new ScanResult();
         private sealed class StreamBuffer
@@ -112,6 +124,8 @@ namespace Round
         private readonly ThreadLocal<StreamBuffer> buffers = new ThreadLocal<StreamBuffer>(() => new StreamBuffer(), true);
         private bool namedStreams;
         private bool legacyIds;
+        /// <summary>Apre ogni file per includere i flussi alternativi: più lento ma più preciso.</summary>
+        internal bool MeasureEachFile { get; set; }
         internal volatile string Current = "";
         internal long Visited;
 
@@ -122,6 +136,8 @@ namespace Round
             if (!GetVolumeInformation(drive, IntPtr.Zero, 0, out serial, out maxName, out flags, IntPtr.Zero, 0))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             namedStreams = (flags & 0x40000) != 0;
+            hardLinks = (flags & 0x00400000) != 0;
+            if (MeasureEachFile) listingLevel = 0;
             var volume = new DriveInfo(drive);
             string format = volume.DriveFormat;
             legacyIds = String.Equals(format, "NTFS", StringComparison.OrdinalIgnoreCase);
@@ -164,12 +180,15 @@ namespace Round
                         order[i].Partial |= child.Partial;
                     }
                 }
+                result.FromDirectoryListing = listingLevel > 0;
                 return result;
             }
             finally
             {
                 foreach (StreamBuffer buffer in buffers.Values) Marshal.FreeHGlobal(buffer.Pointer);
                 buffers.Dispose();
+                foreach (IntPtr listing in listings.Values) Marshal.FreeHGlobal(listing);
+                listings.Dispose();
             }
         }
 
@@ -194,6 +213,103 @@ namespace Round
         }
 
         private void ReadDirectory(Folder dir, ConcurrentBag<Folder> pending, ParallelOptions options, bool parallelFiles)
+        {
+            if (listingLevel > 0 && ReadListing(dir, pending, options)) return;
+            ReadDirectoryByFile(dir, pending, options, parallelFiles);
+        }
+
+        /// <summary>
+        /// Legge nomi e dimensioni allocate direttamente dall'elenco della cartella, con un solo handle per cartella.
+        /// Restituisce false se il file system non supporta la classe di informazioni richiesta.
+        /// </summary>
+        private bool ReadListing(Folder dir, ConcurrentBag<Folder> pending, ParallelOptions options)
+        {
+            using (var handle = CreateFile(dir.Path, 0x1, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero))
+            {
+                if (handle.IsInvalid)
+                {
+                    int code = Marshal.GetLastWin32Error();
+                    if (code != 2 && code != 3) Error(dir.Entry, dir.Path, code);
+                    return true;
+                }
+                IntPtr buffer = listings.Value;
+                bool first = true;
+                int level = listingLevel;
+                while (true)
+                {
+                    options.CancellationToken.ThrowIfCancellationRequested();
+                    if (first) level = listingLevel;
+                    if (level == 0) return false;
+                    int infoClass = level == 2
+                        ? (first ? IdBothDirectoryRestartInfo : IdBothDirectoryInfo)
+                        : (first ? FullDirectoryRestartInfo : FullDirectoryInfo);
+                    if (!GetDirectoryInfo(handle, infoClass, buffer, DirectoryBufferSize))
+                    {
+                        int code = Marshal.GetLastWin32Error();
+                        if (code == 18) return true;
+                        if (first && (code == 87 || code == 124 || code == 50 || code == 1))
+                        {
+                            Interlocked.CompareExchange(ref listingLevel, level - 1, level);
+                            continue;
+                        }
+                        Error(dir.Entry, dir.Path, code);
+                        return true;
+                    }
+                    first = false;
+                    int nameOffset = level == 2 ? 104 : 68;
+                    int offset = 0;
+                    while (true)
+                    {
+                        IntPtr record = buffer + offset;
+                        int next = Marshal.ReadInt32(record, 0);
+                        uint attributes = (uint)Marshal.ReadInt32(record, 56);
+                        int nameBytes = Marshal.ReadInt32(record, 60);
+                        if (nameBytes < 0 || offset + nameOffset + nameBytes > DirectoryBufferSize)
+                            throw new IOException("Risposta del file system non valida.");
+                        string name = Marshal.PtrToStringUni(record + nameOffset, nameBytes / 2);
+                        if (name != "." && name != "..")
+                            AddListed(dir, pending, record, name, attributes, level == 2);
+                        if (next == 0) break;
+                        if (next < nameOffset || offset + next >= DirectoryBufferSize)
+                            throw new IOException("Risposta del file system non valida.");
+                        offset += next;
+                    }
+                }
+            }
+        }
+
+        private void AddListed(Folder dir, ConcurrentBag<Folder> pending, IntPtr record, string name, uint attributes, bool hasId)
+        {
+            Interlocked.Increment(ref Visited);
+            long access = Marshal.ReadInt64(record, 16);
+            if ((attributes & 0x400) != 0)
+            {
+                Interlocked.Increment(ref result.Reparse);
+                lock (result.SkippedExamples)
+                if (result.SkippedExamples.Count < 12) result.SkippedExamples.Add(DisplayPath(dir.Path + "\\" + name));
+                return;
+            }
+            if ((attributes & 0x10) != 0)
+            {
+                var child = new Entry(name, true, dir.Entry) { AccessFileTime = access };
+                dir.Entry.Children.Add(child);
+                pending.Add(new Folder(dir.Path + "\\" + name, child));
+                Interlocked.Increment(ref result.Folders);
+                return;
+            }
+            if (hasId && hardLinks)
+            {
+                long id = Marshal.ReadInt64(record, 96);
+                if (id != 0 && id != -1)
+                    lock (seenIds)
+                        if (!seenIds.Add(id)) { Interlocked.Increment(ref result.Duplicates); return; }
+            }
+            Interlocked.Increment(ref result.Files);
+            dir.Entry.Children.Add(new Entry(name, false, dir.Entry) {
+                Bytes = Marshal.ReadInt64(record, 48), LogicalBytes = Marshal.ReadInt64(record, 40), AccessFileTime = access });
+        }
+
+        private void ReadDirectoryByFile(Folder dir, ConcurrentBag<Folder> pending, ParallelOptions options, bool parallelFiles)
         {
             var batch = parallelFiles ? new List<FileToMeasure>(FileBatchSize) : null;
             FindData data;
@@ -223,7 +339,7 @@ namespace Round
                     }
                     if ((data.Attributes & 0x10) != 0)
                     {
-                        var child = new Entry(data.Name, true) { AccessFileTime = FileTime(data.Accessed) };
+                        var child = new Entry(data.Name, true, dir.Entry) { AccessFileTime = FileTime(data.Accessed) };
                         dir.Entry.Children.Add(child);
                         pending.Add(new Folder(dir.Path + "\\" + data.Name, child));
                         Interlocked.Increment(ref result.Folders);
@@ -304,7 +420,7 @@ namespace Round
                     }
                 }
                 Interlocked.Increment(ref result.Files);
-                return new Entry(name, false) { Bytes = bytes, LogicalBytes = info.EndOfFile, AccessFileTime = accessFileTime };
+                return new Entry(name, false, dir) { Bytes = bytes, LogicalBytes = info.EndOfFile, AccessFileTime = accessFileTime };
             }
         }
 

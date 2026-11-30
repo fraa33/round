@@ -27,6 +27,12 @@ namespace Round
         private readonly ListView table = new FileList();
         private readonly ImageList dots = new ImageList();
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 300 };
+        private const int MaxSearchResults = 1000;
+        private readonly TextBox search = new TextBox();
+        private readonly System.Windows.Forms.Timer searchDelay = new System.Windows.Forms.Timer { Interval = 250 };
+        private List<Entry> found;
+        private volatile int searchVersion;
+        private bool Searching { get { return found != null; } }
         private readonly Stack<Entry> trail = new Stack<Entry>();
         private readonly ToolTip hints = new ToolTip();
         private List<Entry> rows = new List<Entry>();
@@ -144,7 +150,27 @@ namespace Round
             navigation.Controls.Add(overview, 2, 0);
             listing.Controls.Add(navigation, 0, 0);
             pathLabel = LabelOf("", 9, false); pathLabel.ForeColor = Style.Muted;
-            listing.Controls.Add(pathLabel, 0, 1);
+            var pathRow = Grid(2, 1);
+            pathRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            pathRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 240));
+            pathRow.Controls.Add(pathLabel, 0, 0);
+            search.Anchor = AnchorStyles.Left | AnchorStyles.Right; search.Font = Style.Font(10, false);
+            search.BorderStyle = BorderStyle.FixedSingle; search.AccessibleName = "Cerca file e cartelle";
+            search.Enabled = false; search.Tag = "surface";
+            search.HandleCreated += delegate { SendMessage(search.Handle, 0x1501, new IntPtr(1), "Cerca file e cartelle…"); };
+            search.TextChanged += delegate { searchDelay.Stop(); searchDelay.Start(); };
+            search.KeyDown += delegate(object sender, KeyEventArgs e) {
+                if (e.KeyCode == Keys.Escape && search.TextLength > 0) { search.Clear(); e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.Enter) { searchDelay.Stop(); RunSearch(); e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.Down && rows.Count > 0)
+                {
+                    table.Focus(); table.SelectedIndices.Clear(); table.SelectedIndices.Add(0); e.SuppressKeyPress = true;
+                }
+            };
+            searchDelay.Tick += delegate { searchDelay.Stop(); RunSearch(); };
+            hints.SetToolTip(search, "Cerca per nome in tutta l'unità analizzata (Ctrl+F). Esc per tornare alla cartella.");
+            pathRow.Controls.Add(search, 1, 0);
+            listing.Controls.Add(pathRow, 0, 1);
             table.Dock = DockStyle.Fill; table.Margin = Padding.Empty; table.BorderStyle = BorderStyle.None;
             table.View = View.Details; table.FullRowSelect = true; table.MultiSelect = false;
             table.HeaderStyle = ColumnHeaderStyle.Clickable; table.VirtualMode = true;
@@ -171,7 +197,7 @@ namespace Round
             table.DrawSubItem += DrawCell;
             table.MouseDown += ToggleCheckbox;
             table.KeyDown += delegate(object sender, KeyEventArgs e) {
-                if (e.KeyCode == Keys.Space && table.SelectedIndices.Count > 0 && result != null)
+                if (e.KeyCode == Keys.Space && table.SelectedIndices.Count > 0 && result != null && !Searching)
                 { ToggleEntry(rows[table.SelectedIndices[0]]); e.SuppressKeyPress = true; }
             };
             table.ColumnClick += delegate(object sender, ColumnClickEventArgs e) {
@@ -187,8 +213,9 @@ namespace Round
                 string target = folderMenu.Tag as string;
                 if (target == null) return;
                 try {
-                    if (!Directory.Exists(target)) { SetStatus("Cartella non disponibile: " + target); return; }
-                    System.Diagnostics.Process.Start("explorer.exe", "\"" + target + "\"");
+                    if (Directory.Exists(target)) System.Diagnostics.Process.Start("explorer.exe", "\"" + target + "\"");
+                    else if (File.Exists(target)) System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + target + "\"");
+                    else SetStatus("Elemento non disponibile: " + target);
                 }
                 catch (System.ComponentModel.Win32Exception ex) { SetStatus(ex.Message); }
             };
@@ -197,7 +224,8 @@ namespace Round
                 var hit = table.HitTest(e.Location).Item;
                 if (hit == null || hit.Index < 0 || hit.Index >= rows.Count) return;
                 var item = rows[hit.Index];
-                if (item.Children == null) return;
+                if (item == unknown) return;
+                explore.Text = item.Children != null ? "Apri in Esplora file" : "Mostra in Esplora file";
                 table.SelectedIndices.Clear();
                 table.SelectedIndices.Add(hit.Index);
                 folderMenu.Tag = ChildPath(item);
@@ -233,7 +261,11 @@ namespace Round
             back.Click += delegate { GoUp(); };
             overview.Click += delegate {
                 if (result == null || cancellation != null) return;
-                trail.Clear(); folder = result.Root; currentPath = rootPath; ShowFolder();
+                trail.Clear(); folder = result.Root; currentPath = rootPath; ClearSearch(); ShowFolder();
+            };
+            KeyPreview = true;
+            KeyDown += delegate(object sender, KeyEventArgs e) {
+                if (e.KeyData == (Keys.Control | Keys.F) && search.Enabled) { search.Focus(); search.SelectAll(); e.SuppressKeyPress = true; }
             };
             theme.Click += delegate {
                 Style.Dark = !Style.Dark; ApplyTheme();
@@ -268,6 +300,8 @@ namespace Round
         }
 
         private const string ThemeKey = @"HKEY_CURRENT_USER\Software\round";
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, string lParam);
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
@@ -330,7 +364,7 @@ namespace Round
             }
             Entry item = rows[index];
             ring.Highlight(item);
-            chartFoot.Text = item.Name + "  ·  " + Style.Size(item.Bytes) + "  ·  " + Style.Percent(item.Bytes, viewTotal) + Environment.NewLine + Describe(item).Text;
+            chartFoot.Text = item.Name + "  ·  " + Style.Size(item.Bytes) + "  ·  " + Share(item) + Environment.NewLine + Describe(item).Text;
         }
 
         private static TableLayoutPanel Grid(int columns, int rows)
@@ -415,7 +449,7 @@ namespace Round
         {
             var v = drives.SelectedItem as Volume;
             rootPath = v == null ? null : v.Path;
-            currentPath = rootPath; trail.Clear(); result = null; folder = null; unknown = null;
+            currentPath = rootPath; trail.Clear(); result = null; folder = null; unknown = null; ClearSearch();
             excluded.Clear(); reductions.Clear(); ordered.Clear();
             validVolume = false; totalBytes = freeBytes = 0;
             idleStatus = "Seleziona Analizza unità per individuare le cartelle più grandi.";
@@ -451,7 +485,7 @@ namespace Round
                 list.Add(new Entry("Spazio libero", false) { Bytes = freeBytes });
             }
             Populate(list, false);
-            details.Enabled = back.Enabled = overview.Enabled = false; scan.Enabled = validVolume;
+            details.Enabled = back.Enabled = overview.Enabled = search.Enabled = false; scan.Enabled = validVolume;
         }
         private void CancelScan()
         {
@@ -465,6 +499,7 @@ namespace Round
             cancellation = tokenSource; scanner = new Scanner();
             var worker = scanner;
             HighlightRow(-1);
+            ClearSearch(); search.Enabled = false;
             // La tabella resta abilitata: una ListView nativa disabilitata dipinge l'area vuota con lo sfondo chiaro di sistema.
             scan.Text = "Interrompi"; drives.Enabled = reload.Enabled = details.Enabled = back.Enabled = overview.Enabled = ring.Enabled = false;
             ring.SetScanning(true);
@@ -505,6 +540,7 @@ namespace Round
         }
         private void ShowFolder()
         {
+            ClearSearch();
             UpdateMetrics();
             List<Entry> entries;
             if (!ordered.TryGetValue(folder, out entries))
@@ -521,7 +557,7 @@ namespace Round
             chartFoot.Text = "";
             heading.Text = "Cartelle e file";
             pathLabel.Text = currentPath; hints.SetToolTip(pathLabel, currentPath);
-            back.Enabled = overview.Enabled = trail.Count > 0; details.Enabled = true;
+            back.Enabled = overview.Enabled = trail.Count > 0; details.Enabled = search.Enabled = true;
             Populate(entries, true);
             SetStatus(idleStatus);
         }
@@ -540,7 +576,7 @@ namespace Round
             {
                 table.SelectedIndices.Clear();
                 table.VirtualListSize = 0;
-                rows = new List<Entry>(ordered[folder]);
+                rows = new List<Entry>(Searching ? found : ordered[folder]);
                 if (ascending) rows.Sort((a, b) => CompareSize(a, b, true));
                 table.VirtualListSize = rows.Count;
                 table.Columns[1].Text = ascending ? "Su disco ↑" : "Su disco ↓";
@@ -560,7 +596,7 @@ namespace Round
                 table.Columns[1].Text = !measured ? "Su disco" : ascending ? "Su disco ↑" : "Su disco ↓";
                 table.VirtualListSize = rows.Count;
                 hoveredRow = -1;
-                RefreshChart();
+                if (!Searching) RefreshChart();
             }
             finally { table.EndUpdate(); }
             if (rows.Count > 0) table.EnsureVisible(0);
@@ -597,7 +633,7 @@ namespace Round
 
         private void ToggleCheckbox(object sender, MouseEventArgs e)
         {
-            if (e.Button != MouseButtons.Left || e.X < 0 || e.X >= 34 || result == null || cancellation != null) return;
+            if (e.Button != MouseButtons.Left || e.X < 0 || e.X >= 34 || result == null || cancellation != null || Searching) return;
             var item = table.HitTest(e.Location).Item;
             if (item != null) ToggleEntry(rows[item.Index]);
         }
@@ -633,9 +669,9 @@ namespace Round
             if (e.ColumnIndex == 0)
             {
                 Color color;
-                if (result != null)
+                if (result != null && !Searching)
                 {
-                    var box = new Rectangle(area.X + 3, area.Y + (area.Height - 16) / 2, 16, 16);
+                    var box =new Rectangle(area.X + 3, area.Y + (area.Height - 16) / 2, 16, 16);
                     using (var pen = new Pen(Style.Muted)) e.Graphics.DrawRectangle(pen, box);
                     if (!excluded.Contains(item))
                         using (var pen = new Pen(Style.Ink, 2))
@@ -656,11 +692,11 @@ namespace Round
             var item = rows[e.ItemIndex];
             Color color;
             if (!colors.TryGetValue(item, out color)) color = Style.Rest;
-            string name = item.Name;
+            string name = Searching ? RelativePath(item) : item.Name;
             if (item.Children != null) name += @"\";
             if (item.Partial) name += "  (parziale)";
             var li = new ListViewItem(name, dots.Images.IndexOfKey(color.ToArgb().ToString()));
-            li.SubItems.Add(Style.Size(item.Bytes)); li.SubItems.Add(Style.Percent(excluded.Contains(item) ? 0 : VisibleBytes(item), viewTotal));
+            li.SubItems.Add(Style.Size(item.Bytes)); li.SubItems.Add(Share(item));
             li.SubItems.Add(item.AccessFileTime > 0 && item.AccessFileTime <= 2650467743999999999L
                 ? DateTime.FromFileTimeUtc(item.AccessFileTime).ToLocalTime().ToString(result.AccessDateOnly ? "dd/MM/yyyy" : "dd/MM/yyyy HH:mm", Style.Italian) : "—");
             var info = Describe(item);
@@ -728,28 +764,111 @@ namespace Round
                 default: return new Description("File", ext.Length == 0 ? "File senza estensione." : "File con estensione " + ext + ".");
             }
         }
+        /// <summary>Percorso completo ricostruito risalendo i genitori fino alla radice dell'analisi.</summary>
         private string ChildPath(Entry item)
         {
-            return currentPath.TrimEnd('\\') + "\\" + item.Name;
+            if (item.Parent == null) return item.Name;
+            return ChildPath(item.Parent).TrimEnd('\\') + "\\" + item.Name;
+        }
+        private string RelativePath(Entry item)
+        {
+            if (item.Parent == null) return "";
+            string parent = RelativePath(item.Parent);
+            return parent.Length == 0 ? item.Name : parent + "\\" + item.Name;
+        }
+        /// <summary>Quota nella cartella corrente oppure, durante una ricerca, sull'intera analisi.</summary>
+        private string Share(Entry item)
+        {
+            if (Searching) return Style.Percent(item.Bytes, result.Root.Bytes);
+            return Style.Percent(excluded.Contains(item) ? 0 : VisibleBytes(item), viewTotal);
         }
         private void Open(Entry item)
         {
             if (cancellation != null || result == null) return;
             if (item == unknown) { ShowDetails(); return; }
+            if (Searching)
+            {
+                // Apre la cartella trovata, oppure la cartella che contiene il file e lo seleziona.
+                Entry target = item.Children != null ? item : item.Parent;
+                if (target == null) return;
+                trail.Clear();
+                var ancestors = new List<Entry>();
+                for (Entry p = target.Parent; p != null; p = p.Parent) ancestors.Add(p);
+                for (int i = ancestors.Count - 1; i >= 0; i--) trail.Push(ancestors[i]);
+                folder = target; currentPath = ChildPath(target); ShowFolder();
+                int index = rows.IndexOf(item);
+                if (index >= 0)
+                {
+                    table.SelectedIndices.Add(index); table.EnsureVisible(index); table.Focus();
+                }
+                return;
+            }
             if (item.Children != null)
             {
                 trail.Push(folder); folder = item; currentPath = ChildPath(item); ShowFolder();
             }
             else ShowText("Dettagli file", ChildPath(item) + Environment.NewLine + Environment.NewLine +
                 "Spazio allocato su disco   " + Style.Num(item.Bytes) + " byte" + Environment.NewLine +
-                "Quota nella cartella   " + Style.Percent(excluded.Contains(item) ? 0 : VisibleBytes(item), viewTotal));
+                "Quota nella cartella   " + Share(item));
         }
         private void GoUp()
         {
+            if (Searching) { ShowFolder(); return; }
             if (trail.Count == 0) return;
             folder = trail.Pop();
-            currentPath = trail.Count == 0 ? rootPath : currentPath.Substring(0, currentPath.LastIndexOf('\\'));
+            currentPath = trail.Count == 0 ? rootPath : ChildPath(folder);
             ShowFolder();
+        }
+
+        private void ClearSearch()
+        {
+            searchDelay.Stop();
+            searchVersion++;
+            found = null;
+            if (search.TextLength > 0) { search.Text = ""; searchDelay.Stop(); }
+        }
+
+        private async void RunSearch()
+        {
+            if (result == null || cancellation != null) return;
+            string query = search.Text.Trim();
+            if (query.Length == 0)
+            {
+                if (Searching) ShowFolder();
+                return;
+            }
+            int version = ++searchVersion;
+            Entry root = result.Root;
+            SetStatus("Ricerca di “" + query + "”…");
+            var matches = await Task.Run(() => {
+                var list = new List<Entry>();
+                var stack = new Stack<Entry>();
+                stack.Push(root);
+                while (stack.Count > 0)
+                {
+                    if (version != searchVersion) return null;
+                    foreach (Entry child in stack.Pop().Children)
+                    {
+                        if (child.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0) list.Add(child);
+                        if (child.Children != null) stack.Push(child);
+                    }
+                }
+                return list;
+            });
+            if (matches == null || version != searchVersion || IsDisposed || result == null || result.Root != root) return;
+            int total = matches.Count;
+            matches.Sort((a, b) => CompareSize(a, b, false));
+            if (matches.Count > MaxSearchResults) matches.RemoveRange(MaxSearchResults, matches.Count - MaxSearchResults);
+            found = matches;
+            HighlightRow(-1);
+            heading.Text = "Risultati della ricerca";
+            pathLabel.Text = total == 0 ? "Nessun elemento contiene “" + query + "”"
+                : Style.Num(total) + (total == 1 ? " risultato" : " risultati") + " in " + rootPath
+                  + (total > MaxSearchResults ? "  ·  mostrati i " + Style.Num(MaxSearchResults) + " più grandi" : "");
+            hints.SetToolTip(pathLabel, pathLabel.Text);
+            back.Enabled = overview.Enabled = true;
+            Populate(found, true);
+            SetStatus(idleStatus);
         }
         private void ShowDetails()
         {
@@ -763,7 +882,10 @@ namespace Round
                 "File misurati   " + Style.Num(result.Files), "Cartelle individuate   " + Style.Num(result.Folders),
                 "Errori di lettura   " + Style.Num(result.Errors), "Punti di reparse esclusi   " + Style.Num(result.Reparse),
                 "Collegamenti fisici già contati   " + Style.Num(result.Duplicates), "",
-                "Le dimensioni indicano i byte allocati dal file system al momento della lettura. I flussi di dati alternativi sono inclusi sui volumi che li supportano. Un file con più collegamenti fisici è attribuito al primo percorso misurato.",
+                "Le dimensioni indicano i byte allocati dal file system al momento della lettura. " + (result.FromDirectoryListing
+                    ? "Sono lette dagli elenchi delle cartelle senza aprire i singoli file: i flussi di dati alternativi non sono inclusi e un file in scrittura può risultare con una dimensione non ancora aggiornata."
+                    : "I flussi di dati alternativi sono inclusi sui volumi che li supportano.")
+                    + " Un file con più collegamenti fisici è attribuito al primo percorso misurato.",
                 "", "Ultimo accesso mostra la data e l’ora locali registrate da Windows. Anche un programma può accedere a un elemento. Il file system può aggiornare questa data in ritardo o conservarne una precedente.",
                 "", "Lo spazio non attribuito è la differenza tra l’occupato del volume a fine scansione e i file misurati. Può includere metadati, cartelle protette ed elementi esclusi. Giunzioni, collegamenti simbolici e altri punti di reparse vengono saltati.",
                 "", "L’analisi avviene su un disco attivo. Scritture durante la lettura o blocchi condivisi dal file system possono produrre differenze."
@@ -788,7 +910,7 @@ namespace Round
         protected override void Dispose(bool disposing)
         {
             if (disposing) Application.RemoveMessageFilter(this);
-            if (disposing) { timer.Dispose(); hints.Dispose(); }
+            if (disposing) { timer.Dispose(); searchDelay.Dispose(); hints.Dispose(); }
             base.Dispose(disposing);
             if (disposing) dots.Dispose();
         }
