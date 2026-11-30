@@ -24,8 +24,16 @@ namespace Round
             Color.FromArgb(92, 149, 188), Color.FromArgb(163, 111, 140) };
         internal static readonly Color Rest = Color.FromArgb(177, 189, 201), Unknown = Color.FromArgb(112, 124, 139);
         internal static readonly CultureInfo Italian = CultureInfo.GetCultureInfo("it-IT");
+        private static readonly Dictionary<KeyValuePair<float, bool>, Font> fonts = new Dictionary<KeyValuePair<float, bool>, Font>();
+        // I font sono condivisi e restano validi per tutta la durata del processo: non vanno rilasciati da chi li usa.
         internal static Font Font(float size, bool bold)
-        { return new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point); }
+        {
+            var key = new KeyValuePair<float, bool>(size, bold);
+            Font font;
+            if (!fonts.TryGetValue(key, out font))
+                fonts[key] = font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
+            return font;
+        }
         internal static string Num(long value) { return value.ToString("N0", Italian); }
         internal static string Size(long value)
         {
@@ -243,7 +251,7 @@ namespace Round
         }
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { frames.Dispose(); hint.Dispose(); numberFont.Dispose(); compactFont.Dispose(); captionFont.Dispose(); }
+            if (disposing) { frames.Dispose(); hint.Dispose(); }
             base.Dispose(disposing);
         }
     }

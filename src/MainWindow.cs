@@ -465,7 +465,7 @@ namespace Round
             cancellation = tokenSource; scanner = new Scanner();
             var worker = scanner;
             HighlightRow(-1);
-            // A disabled native ListView paints its empty area with the system's light background.
+            // La tabella resta abilitata: una ListView nativa disabilitata dipinge l'area vuota con lo sfondo chiaro di sistema.
             scan.Text = "Interrompi"; drives.Enabled = reload.Enabled = details.Enabled = back.Enabled = overview.Enabled = ring.Enabled = false;
             ring.SetScanning(true);
             SetStatus("Lettura delle cartelle…"); timer.Start();
@@ -483,6 +483,13 @@ namespace Round
                 if (result.Root.Bytes > totalBytes - freeBytes) idleStatus += "  ·  Totali discordanti (vedi dettagli)";
             }
             catch (OperationCanceledException) { idleStatus = "Analisi interrotta." + (result == null ? "" : " È visualizzata l’analisi precedente."); }
+            catch (AggregateException ex)
+            {
+                var inner = ex.Flatten().InnerExceptions;
+                if (inner.Count > 0 && inner.All(x => x is OperationCanceledException))
+                    idleStatus = "Analisi interrotta." + (result == null ? "" : " È visualizzata l’analisi precedente.");
+                else idleStatus = "Analisi non riuscita. " + (inner.Count > 0 ? inner[0].Message : ex.Message);
+            }
             catch (Exception ex) { idleStatus = "Analisi non riuscita. " + ex.Message; }
             finally
             {
@@ -550,7 +557,7 @@ namespace Round
                 table.VirtualListSize = 0; table.SelectedIndices.Clear();
                 rows = measured && ascending ? new List<Entry>(entries) : entries;
                 if (measured && ascending) rows.Sort((a, b) => CompareSize(a, b, true));
-                table.Columns[1].Text = !measured ? "Su disco" : ascending ? "Su disco ?" : "Su disco ?";
+                table.Columns[1].Text = !measured ? "Su disco" : ascending ? "Su disco ↑" : "Su disco ↓";
                 table.VirtualListSize = rows.Count;
                 hoveredRow = -1;
                 RefreshChart();
